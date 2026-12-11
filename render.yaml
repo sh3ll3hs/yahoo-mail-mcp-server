@@ -7,6 +7,8 @@ services:
     name: yahoo-mail-mcp-server
     runtime: docker
     plan: free  # Change to 'starter' or higher for production use
+    # Note: free web services block outbound SMTP (ports 25, 465, 587), so the
+    # send_email tool only works on a paid instance type.
     region: oregon  # Choose: oregon, frankfurt, singapore, ohio
 
     # Build configuration

@@ -8,7 +8,7 @@ A Model Context Protocol (MCP) server that provides full email management for Ya
 - **Stays Connected**: Access tokens are signed and stateless, and refresh tokens are issued, so the connector survives server restarts and idle spin-downs without signing in again (change `OAUTH_CLIENT_SECRET` to revoke all tokens)
 - **UID-Based Operations**: Uses permanent IMAP UIDs that don't change when emails are deleted (v3.0.0+)
 - **Full Email Management**: Complete email operations with batch processing support
-- **Twelve Powerful Tools**:
+- **Thirteen Powerful Tools**:
   - `list_emails`: List recent emails with enriched metadata (size, flags, attachments) and pagination
   - `read_email`: Read the full content of emails (batch support)
   - `search_emails`: Advanced search with filters (date ranges, sender, unread status)
@@ -21,6 +21,7 @@ A Model Context Protocol (MCP) server that provides full email management for Ya
   - `unflag_emails`: Remove flag from emails
   - `move_emails`: Move emails to any folder
   - `create_draft`: Save a new email or a reply to the Drafts folder (never sends)
+  - `send_email`: Send a new email or a reply through Yahoo SMTP (needs a paid instance on Render)
 - **Enriched Metadata**: All emails include UID, size, flags, hasAttachments, and folder information
 - **Advanced Search**: Filter by date range, sender, unread status, and search across any folder
 - **Batch Operations**: All management operations support processing multiple emails at once with accurate success/failure tracking
@@ -35,7 +36,7 @@ A Model Context Protocol (MCP) server that provides full email management for Ya
 
 ### For Local Development
 
-- **Node.js**: Version 18.0.0 or higher
+- **Node.js**: Version 20.0.0 or higher
 - **Yahoo Mail Account**: With app-specific password enabled
 - **Git**: For version control
 
@@ -870,6 +871,38 @@ create_draft({
 create_draft({
   replyToUid: 510867,
   body: "Hello,\n\nThe completed form is attached.\n\nThank you"
+})
+```
+
+### send_email
+
+Send an email from the account immediately through Yahoo's SMTP server (`smtp.mail.yahoo.com`, port 465, TLS), authenticated with the same `YAHOO_EMAIL` and `YAHOO_APP_PASSWORD` as IMAP. **Sending cannot be undone**; use `create_draft` when the message should be reviewed first.
+
+**Parameters:** the same as `create_draft` (`body` required; `to`, `cc`, `bcc`, `subject`, `replyToUid`, `replyFolder`, `includeOriginal`). `to` and `subject` are required unless `replyToUid` is set.
+
+**Response:** JSON with `status: "sent"`, the `messageId`, the final `to`, `cc`, `bcc` and `subject`, the `accepted` and `rejected` recipient lists, and the server's response line
+
+**Notes:**
+- **Render free web services block outbound SMTP** (ports 25, 465 and 587). On a free instance every send fails with a connection error; a paid instance type is required
+- At most 25 recipients (to + cc + bcc) per message
+- Attachments are not supported
+- Yahoo normally files sent mail in the Sent folder itself. If it does not, set `YAHOO_SAVE_SENT_COPY=true` to save a copy over IMAP after each send
+- `YAHOO_SMTP_HOST` and `YAHOO_SMTP_PORT` override the server and port (587 uses STARTTLS)
+- A failed send says whether anything went out: connection, login and recipient errors mean nothing was sent
+
+**Examples:**
+```javascript
+// Send a new email
+send_email({
+  to: ["customer@example.com"],
+  subject: "Your vehicle is ready",
+  body: "Hi,\n\nYour vehicle is ready for pickup.\n\nThanks"
+})
+
+// Send a reply to an existing email
+send_email({
+  replyToUid: 510867,
+  body: "Hello,\n\nThank you, received."
 })
 ```
 
