@@ -5,6 +5,7 @@ A Model Context Protocol (MCP) server that provides full email management for Ya
 ## Features
 
 - **Secure OAuth 2.0 Authentication**: Protect your remote MCP server with OAuth 2.0 authorization code flow with PKCE
+- **Stays Connected**: Access tokens are signed and stateless, and refresh tokens are issued, so the connector survives server restarts and idle spin-downs without signing in again (change `OAUTH_CLIENT_SECRET` to revoke all tokens)
 - **UID-Based Operations**: Uses permanent IMAP UIDs that don't change when emails are deleted (v3.0.0+)
 - **Full Email Management**: Complete email operations with batch processing support
 - **Eleven Powerful Tools**:

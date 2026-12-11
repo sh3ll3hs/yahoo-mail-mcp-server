@@ -14,9 +14,19 @@ import { simpleParser } from 'mailparser';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import crypto from 'crypto';
 
 // Load environment variables from .env file (for local development)
 dotenv.config();
+
+// OAuth token lifetimes (seconds). Override with env vars if needed.
+const DEFAULT_ACCESS_TOKEN_TTL = 60 * 60;             // 1 hour
+const DEFAULT_REFRESH_TOKEN_TTL = 30 * 24 * 60 * 60;  // 30 days
+
+function ttlFromEnv(name, fallback) {
+    const value = Number.parseInt(process.env[name] ?? '', 10);
+    return Number.isFinite(value) && value > 0 ? value : fallback;
+}
 
 class YahooMailMCPServer {
     constructor() {
@@ -35,9 +45,11 @@ class YahooMailMCPServer {
         // Store active SSE transports (for routing messages)
         this.transports = new Map();
 
-        // Store valid OAuth access tokens (in-memory)
-        // In production, use Redis or a database with TTL
-        this.validTokens = new Set();
+        // OAuth access and refresh tokens are stateless: each one is signed
+        // with a key derived from OAUTH_CLIENT_SECRET and carries its own
+        // expiry, so nothing is kept in memory and tokens stay valid across
+        // restarts, redeploys and idle spin-downs. To revoke every issued
+        // token at once, change OAUTH_CLIENT_SECRET.
 
         // Store authorization codes for OAuth authorization code flow
         // In production, use Redis with short TTL (60 seconds)
@@ -45,6 +57,92 @@ class YahooMailMCPServer {
 
         this.setupToolHandlers();
         this.setupErrorHandling();
+    }
+
+    /**
+     * Key used to sign OAuth tokens, derived from OAUTH_CLIENT_SECRET.
+     * Returns null when OAuth is not configured.
+     */
+    getTokenSigningKey() {
+        const secret = process.env.OAUTH_CLIENT_SECRET;
+        if (!secret) return null;
+        return crypto.createHmac('sha256', secret)
+            .update('yahoo-mail-mcp/token-signing/v1')
+            .digest();
+    }
+
+    /**
+     * Create a signed token of the given type ('access' or 'refresh').
+     * Format: base64url(JSON payload) + '.' + base64url(HMAC-SHA256)
+     */
+    signToken(type, ttlSeconds, scope = 'mcp') {
+        const key = this.getTokenSigningKey();
+        if (!key) throw new Error('OAuth not configured: cannot sign tokens');
+
+        const now = Math.floor(Date.now() / 1000);
+        const payload = {
+            typ: type,
+            scope,
+            iat: now,
+            exp: now + ttlSeconds,
+            jti: crypto.randomBytes(16).toString('hex')
+        };
+        const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+        const signature = crypto.createHmac('sha256', key).update(body).digest('base64url');
+        return `${body}.${signature}`;
+    }
+
+    /**
+     * Verify a signed token. Returns its payload when the signature is
+     * valid, the type matches and it has not expired; otherwise null.
+     */
+    verifyToken(token, expectedType) {
+        const key = this.getTokenSigningKey();
+        if (!key || typeof token !== 'string') return null;
+
+        const parts = token.split('.');
+        if (parts.length !== 2) return null;
+        const [body, signature] = parts;
+
+        const expected = Buffer.from(
+            crypto.createHmac('sha256', key).update(body).digest('base64url')
+        );
+        const given = Buffer.from(signature);
+        if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+            return null;
+        }
+
+        let payload;
+        try {
+            payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+        } catch {
+            return null;
+        }
+
+        if (!payload || payload.typ !== expectedType) return null;
+        if (typeof payload.exp !== 'number' || payload.exp <= Math.floor(Date.now() / 1000)) {
+            return null;
+        }
+        return payload;
+    }
+
+    /**
+     * Build an OAuth token response. Refresh tokens are issued for the
+     * authorization_code and refresh_token grants only.
+     */
+    issueTokens(scope = 'mcp', { withRefreshToken = false } = {}) {
+        const accessTtl = ttlFromEnv('ACCESS_TOKEN_TTL_SECONDS', DEFAULT_ACCESS_TOKEN_TTL);
+        const response = {
+            access_token: this.signToken('access', accessTtl, scope),
+            token_type: 'Bearer',
+            expires_in: accessTtl,
+            scope
+        };
+        if (withRefreshToken) {
+            const refreshTtl = ttlFromEnv('REFRESH_TOKEN_TTL_SECONDS', DEFAULT_REFRESH_TOKEN_TTL);
+            response.refresh_token = this.signToken('refresh', refreshTtl, scope);
+        }
+        return response;
     }
 
     /**
@@ -1330,8 +1428,8 @@ class YahooMailMCPServer {
 
             const token = authHeader.substring(7); // Remove 'Bearer ' prefix
 
-            // Validate token (check if it's in our valid tokens set)
-            if (!this.validTokens || !this.validTokens.has(token)) {
+            // Validate token (signature, type and expiry - no server-side state)
+            if (!this.verifyToken(token, 'access')) {
                 console.error('[Auth] Invalid or expired access token');
                 return res.status(401).json({
                     error: 'invalid_token',
@@ -1353,7 +1451,7 @@ class YahooMailMCPServer {
                 issuer: baseUrl,
                 authorization_endpoint: `${baseUrl}/oauth/authorize`,
                 token_endpoint: `${baseUrl}/oauth/token`,
-                grant_types_supported: ['authorization_code', 'client_credentials'],
+                grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials'],
                 response_types_supported: ['code'],
                 token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post'],
                 code_challenge_methods_supported: ['S256'],
@@ -1528,41 +1626,44 @@ class YahooMailMCPServer {
                 // Delete used auth code (one-time use)
                 this.authCodes.delete(code);
 
-                // Generate access token
-                const accessToken = Buffer.from(`${reqClientId}:${Date.now()}:${Math.random()}`).toString('base64');
-                this.validTokens.add(accessToken);
+                // Issue a signed access token plus a refresh token
+                console.error('[OAuth] Access and refresh tokens issued from authorization code');
 
-                console.error('[OAuth] Access token generated from authorization code');
+                return res.json(this.issueTokens(authData.scope || 'mcp', { withRefreshToken: true }));
+            }
 
-                return res.json({
-                    access_token: accessToken,
-                    token_type: 'Bearer',
-                    expires_in: 3600,
-                    scope: authData.scope || 'mcp'
-                });
+            // Handle Refresh Token Grant
+            if (grantType === 'refresh_token') {
+                const refreshPayload = this.verifyToken(req.body?.refresh_token, 'refresh');
+
+                if (!refreshPayload) {
+                    console.error('[OAuth] Invalid or expired refresh token');
+                    return res.status(400).json({
+                        error: 'invalid_grant',
+                        error_description: 'Invalid or expired refresh token'
+                    });
+                }
+
+                // Each refresh returns a new refresh token with a fresh
+                // lifetime, so a connector that is used at least once per
+                // refresh-token lifetime never has to sign in again.
+                console.error('[OAuth] Access token refreshed');
+
+                return res.json(this.issueTokens(refreshPayload.scope || 'mcp', { withRefreshToken: true }));
             }
 
             // Handle Client Credentials Grant
             if (grantType === 'client_credentials') {
-                // Generate access token
-                const accessToken = Buffer.from(`${clientId}:${Date.now()}:${Math.random()}`).toString('base64');
-                this.validTokens.add(accessToken);
-
                 console.error('[OAuth] Access token generated via client credentials');
 
-                return res.json({
-                    access_token: accessToken,
-                    token_type: 'Bearer',
-                    expires_in: 3600,
-                    scope: 'mcp'
-                });
+                return res.json(this.issueTokens('mcp'));
             }
 
             // Unsupported grant type
             console.error('[OAuth] Unsupported grant type:', grantType);
             res.status(400).json({
                 error: 'unsupported_grant_type',
-                error_description: 'Supported grant types: authorization_code, client_credentials'
+                error_description: 'Supported grant types: authorization_code, refresh_token, client_credentials'
             });
         });
 
