@@ -33,6 +33,11 @@
 
 set -euo pipefail
 
+# Never wait on a prompt. Several gcloud calls below hide their output, so a
+# question from gcloud (such as "enable this API and retry?") would look like
+# a hang. With this set, gcloud takes the default answer instead of asking.
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+
 SERVICE="${SERVICE:-yahoo-mail-mcp}"
 REGION="${REGION:-us-east1}"
 PROJECT="${PROJECT:-$(gcloud config get-value project 2>/dev/null || true)}"
@@ -70,6 +75,28 @@ SA_EMAIL="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 
 say "Project: $PROJECT   Region: $REGION   Service: $SERVICE"
 
+# --- Billing and APIs ----------------------------------------------------------
+
+# Nothing can be deployed until an open billing account is linked.
+BILLING_ENABLED="$(gcloud billing projects describe "$PROJECT" --format='value(billingEnabled)' 2>/dev/null || true)"
+case "$BILLING_ENABLED" in
+    [Ff]alse)
+        fail "Billing is not enabled on project '$PROJECT'.
+Link an open billing account, then run this script again:
+    gcloud billing accounts list     (the OPEN column must say True)
+    gcloud billing projects link $PROJECT --billing-account=ACCOUNT_ID
+A closed billing account has to be reopened in the console first:
+    Billing > Account management > Reopen billing account" ;;
+esac
+
+say "Enabling the Google Cloud APIs this needs (can take a minute)"
+gcloud services enable \
+    run.googleapis.com cloudbuild.googleapis.com \
+    artifactregistry.googleapis.com secretmanager.googleapis.com \
+    iam.googleapis.com \
+    --project "$PROJECT" \
+    || fail "Could not enable APIs on project '$PROJECT' (see the error above)."
+
 # --- Redeploy an existing service ----------------------------------------------
 
 if gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" >/dev/null 2>&1; then
@@ -77,13 +104,6 @@ if gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGIO
     gcloud run deploy "$SERVICE" --project "$PROJECT" --region "$REGION" --source . --quiet
 else
     # --- First-time setup ------------------------------------------------------
-
-    say "Enabling the Google Cloud APIs this needs"
-    gcloud services enable \
-        run.googleapis.com cloudbuild.googleapis.com \
-        artifactregistry.googleapis.com secretmanager.googleapis.com \
-        --project "$PROJECT" \
-        || fail "Could not enable APIs. The usual cause is that billing is not enabled for project '$PROJECT'."
 
     say "Configuration (secrets are not shown as you type)"
     if [ -z "${YAHOO_EMAIL:-}" ]; then
