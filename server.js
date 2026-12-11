@@ -8,6 +8,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import Imap from 'imap';
 import { simpleParser } from 'mailparser';
@@ -17,6 +18,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
+import net from 'net';
 
 // Load environment variables from .env file (for local development)
 dotenv.config();
@@ -151,11 +153,36 @@ class YahooMailMCPServer {
     }
 
     /**
+     * Build a separate MCP server instance with the same tools. The
+     * Streamable HTTP endpoint (/mcp) uses one per request, so that requests
+     * never share a transport.
+     */
+    createMcpServer() {
+        const server = new Server(
+            {
+                name: 'yahoo-mail-mcp',
+                version: '3.0.0',
+            },
+            {
+                capabilities: {
+                    tools: {},
+                },
+            }
+        );
+
+        this.setupToolHandlers(server);
+        server.onerror = (error) => {
+            console.error('[MCP Error]', error);
+        };
+        return server;
+    }
+
+    /**
      * Setup MCP tool handlers
      */
-    setupToolHandlers() {
+    setupToolHandlers(server = this.server) {
         // Handle tool listing
-        this.server.setRequestHandler(ListToolsRequestSchema, async () => {
+        server.setRequestHandler(ListToolsRequestSchema, async () => {
             return {
                 tools: [
                     {
@@ -520,7 +547,7 @@ class YahooMailMCPServer {
         });
 
         // Handle tool execution
-        this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+        server.setRequestHandler(CallToolRequestSchema, async (request) => {
             const { name, arguments: args } = request.params;
 
             try {
@@ -1831,6 +1858,35 @@ class YahooMailMCPServer {
     }
 
     /**
+     * Helper: Check whether this host can open a connection to the SMTP
+     * server. It connects and hangs up: no login, no mail. Some hosts block
+     * outbound ports 465 and 587, which makes send_email time out. The result
+     * is kept for a minute, so repeated calls do not open new connections.
+     */
+    checkSmtpReachable() {
+        const now = Date.now();
+        if (this.smtpCheck && now - this.smtpCheck.at < 60000) {
+            return this.smtpCheck.result;
+        }
+
+        const { host, port } = this.getSmtpSettings();
+        const result = new Promise((resolve) => {
+            const socket = net.connect({ host, port });
+            const finish = (reachable, error) => {
+                socket.destroy();
+                resolve(error ? { host, port, reachable, error } : { host, port, reachable });
+            };
+            socket.setTimeout(5000);
+            socket.once('connect', () => finish(true));
+            socket.once('timeout', () => finish(false, 'connection timed out'));
+            socket.once('error', (err) => finish(false, err.code || err.message));
+        });
+
+        this.smtpCheck = { at: now, result };
+        return result;
+    }
+
+    /**
      * Helper: Create the SMTP transport used by send_email.
      */
     createSmtpTransport() {
@@ -2037,7 +2093,7 @@ class YahooMailMCPServer {
             origin: true,  // Allow all origins (Render's proxy may modify origin headers)
             credentials: true,
             methods: ['GET', 'POST', 'OPTIONS'],
-            allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Requested-With'],
+            allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Requested-With', 'MCP-Protocol-Version'],
             exposedHeaders: ['Content-Type'],
             maxAge: 86400  // Cache preflight for 24 hours
         }));
@@ -2088,6 +2144,13 @@ class YahooMailMCPServer {
                 return next();
             }
 
+            // On the Streamable HTTP endpoint, tell the client where the OAuth
+            // metadata for this resource lives (MCP authorization spec).
+            if (req.path === '/mcp') {
+                res.set('WWW-Authenticate',
+                    `Bearer resource_metadata="https://${req.get('host')}/.well-known/oauth-protected-resource/mcp"`);
+            }
+
             // Validate OAuth Bearer token
             const authHeader = req.headers.authorization;
             if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -2110,6 +2173,7 @@ class YahooMailMCPServer {
             }
 
             console.error('[Auth] OAuth authentication successful');
+            res.removeHeader('WWW-Authenticate');
             next();
         };
 
@@ -2158,6 +2222,11 @@ class YahooMailMCPServer {
             res.json(getOAuthMetadata(req));
         });
 
+        app.get('/.well-known/oauth-authorization-server/mcp', (req, res) => {
+            console.error('[OAuth] Authorization server metadata for /mcp requested');
+            res.json(getOAuthMetadata(req));
+        });
+
         // OAuth Protected Resource Metadata
         app.get('/.well-known/oauth-protected-resource', (req, res) => {
             console.error('[OAuth] Protected resource metadata requested');
@@ -2167,6 +2236,11 @@ class YahooMailMCPServer {
         app.get('/.well-known/oauth-protected-resource/mcp/sse', (req, res) => {
             console.error('[OAuth] Protected resource metadata for /mcp/sse requested');
             res.json(getProtectedResourceMetadata(req, '/mcp/sse'));
+        });
+
+        app.get('/.well-known/oauth-protected-resource/mcp', (req, res) => {
+            console.error('[OAuth] Protected resource metadata for /mcp requested');
+            res.json(getProtectedResourceMetadata(req, '/mcp'));
         });
 
         // OAuth Authorization Endpoint (Authorization Code Flow)
@@ -2348,9 +2422,11 @@ class YahooMailMCPServer {
             });
         });
 
-        // Health check endpoint (enhanced with environment info)
-        app.get('/health', (req, res) => {
-            res.json({
+        // Health check endpoint (enhanced with environment info).
+        // /health?smtp=1 also reports whether this host can reach the SMTP
+        // server, which is what send_email needs.
+        app.get('/health', async (req, res) => {
+            const health = {
                 status: 'ok',
                 service: 'yahoo-mail-mcp',
                 version: '3.0.0',
@@ -2362,8 +2438,57 @@ class YahooMailMCPServer {
                     passwordConfigured: !!process.env.YAHOO_APP_PASSWORD,
                     transportMode: process.env.TRANSPORT_MODE || 'stdio'
                 }
-            });
+            };
+
+            if (req.query.smtp === '1') {
+                health.smtp = await this.checkSmtpReachable();
+            }
+
+            res.json(health);
         });
+
+        // Streamable HTTP endpoint for MCP (stateless).
+        // Each POST carries one JSON-RPC message and its reply comes back on
+        // the same response, so no connection stays open between calls and no
+        // session is kept in memory. That suits hosts that scale to zero or
+        // bill for open connections, such as Google Cloud Run.
+        app.post('/mcp', async (req, res) => {
+            const mcpServer = this.createMcpServer();
+            const transport = new StreamableHTTPServerTransport({
+                sessionIdGenerator: undefined  // stateless: no session IDs
+            });
+
+            res.on('close', () => {
+                transport.close().catch(() => {});
+                mcpServer.close().catch(() => {});
+            });
+
+            try {
+                await mcpServer.connect(transport);
+                await transport.handleRequest(req, res, req.body);
+            } catch (error) {
+                console.error('[MCP] Error handling Streamable HTTP request:', error);
+                if (!res.headersSent) {
+                    res.status(500).json({
+                        jsonrpc: '2.0',
+                        error: { code: -32603, message: 'Internal server error' },
+                        id: null
+                    });
+                }
+            }
+        });
+
+        // Stateless mode has no server-initiated stream to open (GET) and no
+        // session to end (DELETE).
+        const mcpMethodNotAllowed = (req, res) => {
+            res.status(405).set('Allow', 'POST').json({
+                jsonrpc: '2.0',
+                error: { code: -32000, message: 'Method not allowed.' },
+                id: null
+            });
+        };
+        app.get('/mcp', mcpMethodNotAllowed);
+        app.delete('/mcp', mcpMethodNotAllowed);
 
         // SSE endpoint for MCP
         app.get('/mcp/sse', async (req, res) => {
@@ -2442,6 +2567,7 @@ class YahooMailMCPServer {
                 description: 'MCP server for Yahoo Mail access via IMAP',
                 endpoints: {
                     health: '/health',
+                    mcp: '/mcp',
                     sse: '/mcp/sse',
                     message: '/mcp/message'
                 },
@@ -2465,6 +2591,7 @@ class YahooMailMCPServer {
 
         app.listen(port, () => {
             console.error(`Yahoo Mail MCP server running on port ${port}`);
+            console.error(`Streamable HTTP endpoint: http://localhost:${port}/mcp`);
             console.error(`SSE endpoint: http://localhost:${port}/mcp/sse`);
             console.error(`Health check: http://localhost:${port}/health`);
         });

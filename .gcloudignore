@@ -1,0 +1,21 @@
+# Files that "gcloud run deploy --source ." must not upload to Cloud Build.
+# The image only needs package*.json, server.js and the Dockerfile.
+
+# Never upload local credentials
+.env
+.env.*
+!.env.example
+
+.git
+.gitignore
+.gitattributes
+node_modules/
+*.md
+docker-compose.yml
+render.yaml
+deploy-cloudrun.sh
+*.patch
+*.log
+.DS_Store
+.vscode/
+.idea/

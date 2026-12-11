@@ -364,6 +364,43 @@ Can you read email number 5?
 Can you search for emails from john@example.com?
 ```
 
+## Deploying to Google Cloud Run
+
+Use Cloud Run if you need `send_email`. Render's free web services block
+outbound SMTP (ports 465 and 587), so sending cannot work there. Google Cloud
+blocks only port 25.
+
+**You need**: a Google Cloud project with billing enabled (the free tier
+requires a billing account), and either the `gcloud` CLI or Google Cloud Shell.
+
+```bash
+gcloud auth login
+gcloud config set project YOUR_PROJECT_ID
+./deploy-cloudrun.sh
+```
+
+The script asks for the Yahoo address, the Yahoo app password and the OAuth
+client ID and secret. Enter the same OAuth values as on your old host to keep
+your connector credentials, or leave them blank to generate new ones. It then:
+
+- stores `YAHOO_APP_PASSWORD` and `OAUTH_CLIENT_SECRET` in Secret Manager
+- creates a service account that can read only those two secrets
+- builds the `Dockerfile` with Cloud Build and deploys it (one instance at
+  most, scaling to zero when idle)
+- calls `/health?smtp=1` to confirm the host can reach Yahoo's SMTP server
+
+Run the script again to redeploy after a code change; settings are kept.
+
+**Connector URL**: `https://YOUR-SERVICE-URL/mcp`
+
+`/mcp` is a stateless Streamable HTTP endpoint: each tool call is one short
+request. `/mcp/sse` also works, but it holds a connection open for the whole
+session, and Cloud Run bills an instance for as long as a request is open.
+
+**Cost**: Cloud Run's free tier (request-based billing) covers 180,000
+vCPU-seconds, 360,000 GiB-seconds and 2 million requests per month. Usage
+beyond that is billed, so set a budget alert on the billing account.
+
 ## Troubleshooting
 
 ### Common Issues
