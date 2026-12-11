@@ -628,7 +628,8 @@ class YahooMailMCPServer {
                 // Fetch with struct for attachments and size
                 const fetch = imap.seq.fetch(`${startSeq}:${endSeq}`, {
                     bodies: 'HEADER.FIELDS (FROM TO SUBJECT DATE)',
-                    struct: true
+                    struct: true,
+                    size: true  // without this, attrs.size is undefined and size reports 0
                 });
 
                 const emails = [];
@@ -831,7 +832,8 @@ class YahooMailMCPServer {
                     // Fetch details for these UIDs
                     const fetch = imap.fetch(limitedResults, {
                         bodies: 'HEADER.FIELDS (FROM TO SUBJECT DATE)',
-                        struct: true
+                        struct: true,
+                        size: true  // without this, attrs.size is undefined and size reports 0
                     });
 
                     const emails = [];
@@ -1030,20 +1032,26 @@ class YahooMailMCPServer {
                 // CRITICAL: Use imap.fetch() (NOT imap.seq.fetch) for UID-based fetch
                 const fetch = imap.fetch(source, {
                     bodies: '',
-                    struct: true
+                    struct: true,
+                    size: true
                 });
 
-                const emails = [];
+                // One promise per message. mailparser is asynchronous and finishes
+                // after the IMAP fetch itself has ended, so the response has to wait
+                // for these promises. Reading a shared array in fetch 'end' returned
+                // an empty result whenever parsing had not finished yet.
+                const pending = [];
                 const foundUIDs = new Set();
 
                 fetch.on('message', (msg, seqno) => {
-                    let buffer = '';
                     let attrs = null;
+                    let parsing = null;
 
-                    msg.on('body', (stream, info) => {
-                        stream.on('data', (chunk) => {
-                            buffer += chunk.toString('ascii');
-                        });
+                    msg.on('body', (stream) => {
+                        // Give mailparser the raw byte stream. Decoding it to an
+                        // 'ascii' string first corrupts non-ASCII bytes in 8-bit bodies.
+                        parsing = simpleParser(stream);
+                        parsing.catch(() => {});  // handled where it is awaited below
                     });
 
                     msg.once('attributes', (attributes) => {
@@ -1051,27 +1059,49 @@ class YahooMailMCPServer {
                         foundUIDs.add(attributes.uid);
                     });
 
-                    msg.once('end', () => {
-                        simpleParser(buffer, (err, parsed) => {
-                            if (err) {
-                                console.error('Error parsing email:', err);
-                                return;
-                            }
-
-                            emails.push({
-                                uid: attrs.uid,
+                    pending.push(new Promise((resolveMessage) => {
+                        msg.once('end', async () => {
+                            const base = {
+                                uid: attrs?.uid,
                                 sequenceNumber: seqno,  // Still include for reference
-                                from: parsed.from?.text || 'Unknown',
-                                to: parsed.to?.text || 'Unknown',
-                                subject: parsed.subject || 'No Subject',
-                                date: parsed.date || 'Unknown Date',
-                                size: attrs.size || 0,
-                                flags: attrs.flags || [],
-                                hasAttachments: this.hasAttachments(attrs.struct),
-                                content: parsed.text || parsed.html || 'No content available'
-                            });
+                                size: attrs?.size || 0,
+                                flags: attrs?.flags || []
+                            };
+
+                            try {
+                                if (!parsing) {
+                                    throw new Error('the server returned no message body');
+                                }
+                                const parsed = await parsing;
+
+                                // Real attachments only (skip inline images in HTML mail)
+                                const attachments = (parsed.attachments || [])
+                                    .filter(a => !a.related)
+                                    .map(a => ({
+                                        filename: a.filename || '(unnamed)',
+                                        contentType: a.contentType || 'application/octet-stream',
+                                        size: a.size || 0
+                                    }));
+
+                                resolveMessage({
+                                    ...base,
+                                    from: parsed.from?.text || 'Unknown',
+                                    to: parsed.to?.text || 'Unknown',
+                                    replyTo: parsed.replyTo?.text || null,
+                                    subject: parsed.subject || 'No Subject',
+                                    date: parsed.date || 'Unknown Date',
+                                    hasAttachments: attachments.length > 0 || this.hasAttachments(attrs?.struct),
+                                    attachments,
+                                    content: parsed.text || parsed.html || 'No content available'
+                                });
+                            } catch (err) {
+                                // Report the failure in the tool result instead of
+                                // silently dropping the message.
+                                console.error(`[IMAP] Error parsing email UID ${base.uid}:`, err);
+                                resolveMessage({ ...base, error: err?.message || String(err) });
+                            }
                         });
-                    });
+                    }));
                 });
 
                 fetch.once('error', (err) => {
@@ -1079,7 +1109,7 @@ class YahooMailMCPServer {
                     reject(err);
                 });
 
-                fetch.once('end', () => {
+                fetch.once('end', async () => {
                     imap.end();
 
                     // Check for missing UIDs
@@ -1087,35 +1117,61 @@ class YahooMailMCPServer {
                     if (missingUIDs.length > 0) {
                         reject(new Error(
                             `UIDs not found: ${missingUIDs.join(', ')}. ` +
-                            `Found ${emails.length} of ${uids.length} requested emails. ` +
+                            `Found ${foundUIDs.size} of ${uids.length} requested emails. ` +
                             `Missing UIDs may have been deleted or moved to another folder.`
                         ));
                         return;
                     }
 
-                    // Sort by UID for consistent output
-                    emails.sort((a, b) => a.uid - b.uid);
+                    try {
+                        // Wait until every fetched message has been parsed
+                        const emails = await Promise.all(pending);
 
-                    // Format output
-                    const emailContent = emails.map(email =>
-                        `📧 Email UID: ${email.uid} (Seq #${email.sequenceNumber})\n\n` +
-                        `From: ${email.from}\n` +
-                        `To: ${email.to}\n` +
-                        `Subject: ${email.subject}\n` +
-                        `Date: ${email.date}\n` +
-                        `Size: ${email.size} bytes\n` +
-                        `Flags: ${email.flags.join(', ') || 'None'}\n` +
-                        `Has Attachments: ${email.hasAttachments ? 'Yes' : 'No'}\n\n` +
-                        `--- Content ---\n` +
-                        `${email.content}`
-                    ).join('\n\n' + '='.repeat(80) + '\n\n');
+                        // Sort by UID for consistent output
+                        emails.sort((a, b) => a.uid - b.uid);
 
-                    resolve({
-                        content: [{
-                            type: 'text',
-                            text: emailContent
-                        }]
-                    });
+                        const formatSize = (bytes) => bytes >= 1024 * 1024
+                            ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+                            : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} bytes`;
+
+                        // Format output
+                        const emailContent = emails.map(email => {
+                            const header = `📧 Email UID: ${email.uid} (Seq #${email.sequenceNumber})\n\n`;
+
+                            if (email.error) {
+                                return header +
+                                    `Error: this message was fetched but could not be parsed: ${email.error}`;
+                            }
+
+                            const attachmentList = email.attachments.length > 0
+                                ? `Attachments: ${email.attachments
+                                    .map(a => `${a.filename} (${a.contentType}, ${formatSize(a.size)})`)
+                                    .join('; ')}\n`
+                                : '';
+
+                            return header +
+                                `From: ${email.from}\n` +
+                                `To: ${email.to}\n` +
+                                (email.replyTo ? `Reply-To: ${email.replyTo}\n` : '') +
+                                `Subject: ${email.subject}\n` +
+                                `Date: ${email.date}\n` +
+                                `Size: ${email.size} bytes\n` +
+                                `Flags: ${email.flags.join(', ') || 'None'}\n` +
+                                `Has Attachments: ${email.hasAttachments ? 'Yes' : 'No'}\n` +
+                                attachmentList +
+                                `\n--- Content ---\n` +
+                                `${email.content}`;
+                        }).join('\n\n' + '='.repeat(80) + '\n\n');
+
+                        resolve({
+                            content: [{
+                                type: 'text',
+                                text: emailContent
+                            }]
+                        });
+                    } catch (err) {
+                        reject(err);
+                    }
                 });
             });
         });
