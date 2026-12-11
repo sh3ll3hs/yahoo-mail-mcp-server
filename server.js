@@ -11,6 +11,7 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import Imap from 'imap';
 import { simpleParser } from 'mailparser';
+import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -401,6 +402,53 @@ class YahooMailMCPServer {
                             type: 'object',
                             properties: {}
                         }
+                    },
+                    {
+                        name: 'create_draft',
+                        description: 'Save an email as a draft in the Yahoo Mail Drafts folder. This does NOT send anything: the draft stays in Drafts until a person opens it in Yahoo Mail, reviews it and sends it. Set replyToUid to draft a reply to an existing email; the recipient, subject and threading headers are then filled in from that email. Attachments cannot be added by this tool and must be added in Yahoo Mail before sending.',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                to: {
+                                    type: 'array',
+                                    items: { type: 'string' },
+                                    description: 'Recipient addresses ("name@example.com" or "Name <name@example.com>"). Optional when replyToUid is set (defaults to the original email\'s Reply-To, or its sender).'
+                                },
+                                cc: {
+                                    type: 'array',
+                                    items: { type: 'string' },
+                                    description: 'CC addresses (optional)'
+                                },
+                                bcc: {
+                                    type: 'array',
+                                    items: { type: 'string' },
+                                    description: 'BCC addresses (optional)'
+                                },
+                                subject: {
+                                    type: 'string',
+                                    description: 'Subject line. Optional when replyToUid is set (defaults to "Re: " plus the original subject).'
+                                },
+                                body: {
+                                    type: 'string',
+                                    description: 'Plain-text body of the email'
+                                },
+                                replyToUid: {
+                                    type: 'number',
+                                    description: 'UID of an existing email to reply to (from list_emails or search_emails). Omit for a new email.'
+                                },
+                                replyFolder: {
+                                    type: 'string',
+                                    description: 'Folder containing the email being replied to (default: INBOX)',
+                                    default: 'INBOX'
+                                },
+                                includeOriginal: {
+                                    type: 'boolean',
+                                    description: 'When replying, quote the original message text below the body (default: true)',
+                                    default: true
+                                }
+                            },
+                            required: ['body']
+                        }
                     }
                 ]
             };
@@ -451,6 +499,9 @@ class YahooMailMCPServer {
 
                     case 'list_folders':
                         return await this.listFolders();
+
+                    case 'create_draft':
+                        return await this.createDraft(args || {});
 
                     default:
                         throw new Error(`Unknown tool: ${name}`);
@@ -1376,6 +1427,284 @@ class YahooMailMCPServer {
         });
     }
 
+    /**
+     * Helper: Parse and validate a list of email addresses for a draft.
+     * Accepts an array (or a comma-separated string) of "user@example.com"
+     * or "Name <user@example.com>" entries.
+     * Returns { addresses: [{ name, address }], invalid: [original strings] }.
+     */
+    parseAddressList(value) {
+        const addresses = [];
+        const invalid = [];
+
+        if (value === undefined || value === null || value === '') {
+            return { addresses, invalid };
+        }
+
+        const entries = Array.isArray(value) ? value : String(value).split(',');
+        const addressPattern = /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/;
+
+        for (const entry of entries) {
+            if (typeof entry !== 'string') {
+                invalid.push(String(entry));
+                continue;
+            }
+
+            const raw = entry.trim();
+            if (!raw) continue;
+
+            // Line breaks in an address could be used to inject extra headers
+            if (/[\r\n]/.test(raw)) {
+                invalid.push(raw.replace(/[\r\n]+/g, ' '));
+                continue;
+            }
+
+            const named = raw.match(/^(.*)<([^<>]+)>$/);
+            const address = (named ? named[2] : raw).trim();
+            const name = named ? named[1].trim().replace(/^"(.*)"$/, '$1').trim() : '';
+
+            if (!addressPattern.test(address)) {
+                invalid.push(raw);
+                continue;
+            }
+
+            addresses.push({ name, address });
+        }
+
+        return { addresses, invalid };
+    }
+
+    /**
+     * Helper: Fetch and fully parse one email by UID on an open connection.
+     * Opens the folder read-only, so the message is not marked as read.
+     */
+    fetchParsedEmail(imap, uid, folder = 'INBOX') {
+        return new Promise((resolve, reject) => {
+            imap.openBox(folder, true, (err) => {
+                if (err) {
+                    reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
+                    return;
+                }
+
+                const fetch = imap.fetch([uid], { bodies: '' });
+                let parsing = null;
+
+                fetch.on('message', (msg) => {
+                    msg.on('body', (stream) => {
+                        parsing = simpleParser(stream);
+                        parsing.catch(() => {});  // handled where it is awaited below
+                    });
+                });
+
+                fetch.once('error', (fetchErr) => reject(fetchErr));
+
+                fetch.once('end', async () => {
+                    if (!parsing) {
+                        reject(new Error(
+                            `UID ${uid} not found in folder "${folder}". ` +
+                            `It may have been deleted or moved to another folder.`
+                        ));
+                        return;
+                    }
+
+                    try {
+                        resolve(await parsing);
+                    } catch (parseErr) {
+                        reject(new Error(`Could not parse email UID ${uid}: ${parseErr.message}`));
+                    }
+                });
+            });
+        });
+    }
+
+    /**
+     * Helper: Find the account's Drafts folder. Prefers the folder carrying
+     * the \Drafts special-use flag (Yahoo names it "Draft"), then falls back
+     * to a folder named Draft/Drafts.
+     */
+    findDraftsFolder(imap) {
+        return new Promise((resolve, reject) => {
+            imap.getBoxes((err, boxes) => {
+                if (err) {
+                    reject(new Error(`Failed to retrieve folders: ${err.message}`));
+                    return;
+                }
+
+                const folders = this.flattenFolders(boxes).filter(f => f.selectable);
+                const bySpecialUse = folders.find(f =>
+                    f.flags.some(flag => String(flag).toLowerCase() === '\\drafts')
+                );
+                const byName = folders.find(f => /^drafts?$/i.test(f.name));
+                const found = bySpecialUse || byName;
+
+                if (!found) {
+                    reject(new Error('Could not find a Drafts folder in this account. Use list_folders to see available folders.'));
+                    return;
+                }
+
+                resolve(found.name);
+            });
+        });
+    }
+
+    /**
+     * Save an email to the Drafts folder. Nothing is sent: the draft waits
+     * there until a person opens it in Yahoo Mail and sends it.
+     */
+    async createDraft(args = {}) {
+        const fail = (message) => ({
+            content: [{ type: 'text', text: `Error: ${message}` }]
+        });
+
+        // ---- validate input before opening a connection ----
+        const body = typeof args.body === 'string' ? args.body : '';
+        if (!body.trim()) {
+            return fail('body is required');
+        }
+        if (body.length > 500000) {
+            return fail('body is too long (max 500,000 characters)');
+        }
+
+        const to = this.parseAddressList(args.to);
+        const cc = this.parseAddressList(args.cc);
+        const bcc = this.parseAddressList(args.bcc);
+        const invalid = [...to.invalid, ...cc.invalid, ...bcc.invalid];
+        if (invalid.length > 0) {
+            return fail(`invalid email address(es): ${invalid.join(', ')}`);
+        }
+
+        const isReply = args.replyToUid !== undefined && args.replyToUid !== null;
+        if (isReply) {
+            const uidError = this.validateUIDs([args.replyToUid]);
+            if (uidError) {
+                return fail('replyToUid must be a positive integer UID');
+            }
+        }
+
+        // A subject is a single header line; collapse any line breaks
+        let subject = typeof args.subject === 'string'
+            ? args.subject.replace(/[\r\n]+/g, ' ').trim()
+            : '';
+        if (subject.length > 900) {
+            return fail('subject is too long (max 900 characters)');
+        }
+
+        if (!isReply && to.addresses.length === 0) {
+            return fail('to is required unless replyToUid is set');
+        }
+        if (!isReply && !subject) {
+            return fail('subject is required unless replyToUid is set');
+        }
+
+        const from = process.env.YAHOO_EMAIL;
+        const replyFolder = args.replyFolder || 'INBOX';
+        const includeOriginal = args.includeOriginal !== false;
+
+        const imap = await this.createImapConnection();
+
+        try {
+            let recipients = to.addresses;
+            let text = body;
+            let inReplyTo;
+            let references;
+
+            if (isReply) {
+                const original = await this.fetchParsedEmail(imap, args.replyToUid, replyFolder);
+
+                // Reply goes to Reply-To when the sender set one, otherwise to From
+                if (recipients.length === 0) {
+                    const source = original.replyTo?.value?.length
+                        ? original.replyTo.value
+                        : (original.from?.value || []);
+                    recipients = source
+                        .filter(a => a && a.address)
+                        .map(a => ({ name: a.name || '', address: a.address }));
+                }
+                if (recipients.length === 0) {
+                    return fail(`could not work out who to reply to for UID ${args.replyToUid}; pass "to" explicitly`);
+                }
+
+                if (!subject) {
+                    const originalSubject = (original.subject || '').replace(/[\r\n]+/g, ' ').trim();
+                    subject = /^re:/i.test(originalSubject) ? originalSubject : `Re: ${originalSubject}`.trim();
+                }
+
+                // Threading headers so the reply joins the original conversation
+                if (original.messageId) {
+                    inReplyTo = original.messageId;
+                    const previous = Array.isArray(original.references)
+                        ? original.references
+                        : (original.references ? [original.references] : []);
+                    references = [...previous, original.messageId];
+                }
+
+                if (includeOriginal) {
+                    let originalText = (original.text || '').trim();
+                    if (originalText.length > 20000) {
+                        originalText = originalText.slice(0, 20000) + '\n[...]';
+                    }
+                    if (originalText) {
+                        const when = original.date instanceof Date ? original.date.toUTCString() : 'an earlier date';
+                        const who = original.from?.text || 'the sender';
+                        const quoted = originalText.split(/\r?\n/).map(line => `> ${line}`).join('\n');
+                        text = `${body.replace(/\s+$/, '')}\n\nOn ${when}, ${who} wrote:\n${quoted}\n`;
+                    }
+                }
+            }
+
+            const draftsFolder = await this.findDraftsFolder(imap);
+
+            const message = new MailComposer({
+                from,
+                to: recipients,
+                cc: cc.addresses,
+                bcc: bcc.addresses,
+                subject,
+                text,
+                inReplyTo,
+                references
+            }).compile();
+            message.keepBcc = true;  // a draft must keep its Bcc line
+            const raw = await message.build();
+
+            // No `date` option: node-imap formats it wrongly outside UTC, and
+            // the server stamps the current time anyway.
+            const uid = await new Promise((resolve, reject) => {
+                imap.append(raw, { mailbox: draftsFolder, flags: ['\\Draft', '\\Seen'] }, (err, newUid) => {
+                    if (err) {
+                        reject(new Error(`Failed to save draft to "${draftsFolder}": ${err.message}`));
+                        return;
+                    }
+                    resolve(typeof newUid === 'number' ? newUid : null);
+                });
+            });
+
+            const format = (list) => list.map(a => a.name ? `${a.name} <${a.address}>` : a.address);
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                        status: 'draft_saved',
+                        sent: false,
+                        folder: draftsFolder,
+                        uid,
+                        from,
+                        to: format(recipients),
+                        cc: format(cc.addresses),
+                        bcc: format(bcc.addresses),
+                        subject,
+                        replyToUid: isReply ? args.replyToUid : null,
+                        bodyCharacters: text.length,
+                        note: 'Saved as a draft only. Nothing was sent. Open Drafts in Yahoo Mail to review it, add any attachments, and send.'
+                    }, null, 2)
+                }]
+            };
+        } finally {
+            imap.end();
+        }
+    }
+
     setupErrorHandling() {
         this.server.onerror = (error) => {
             console.error('[MCP Error]', error);
@@ -1839,7 +2168,9 @@ class YahooMailMCPServer {
                     'mark_as_unread',
                     'flag_emails',
                     'unflag_emails',
-                    'move_emails'
+                    'move_emails',
+                    'list_folders',
+                    'create_draft'
                 ]
             });
         });

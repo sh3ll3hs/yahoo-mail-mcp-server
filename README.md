@@ -8,7 +8,7 @@ A Model Context Protocol (MCP) server that provides full email management for Ya
 - **Stays Connected**: Access tokens are signed and stateless, and refresh tokens are issued, so the connector survives server restarts and idle spin-downs without signing in again (change `OAUTH_CLIENT_SECRET` to revoke all tokens)
 - **UID-Based Operations**: Uses permanent IMAP UIDs that don't change when emails are deleted (v3.0.0+)
 - **Full Email Management**: Complete email operations with batch processing support
-- **Eleven Powerful Tools**:
+- **Twelve Powerful Tools**:
   - `list_emails`: List recent emails with enriched metadata (size, flags, attachments) and pagination
   - `read_email`: Read the full content of emails (batch support)
   - `search_emails`: Advanced search with filters (date ranges, sender, unread status)
@@ -20,6 +20,7 @@ A Model Context Protocol (MCP) server that provides full email management for Ya
   - `flag_emails`: Flag emails as important/starred
   - `unflag_emails`: Remove flag from emails
   - `move_emails`: Move emails to any folder
+  - `create_draft`: Save a new email or a reply to the Drafts folder (never sends)
 - **Enriched Metadata**: All emails include UID, size, flags, hasAttachments, and folder information
 - **Advanced Search**: Filter by date range, sender, unread status, and search across any folder
 - **Batch Operations**: All management operations support processing multiple emails at once with accurate success/failure tracking
@@ -834,6 +835,42 @@ list_folders()
 //     { "name": "Archive", "path": "Archive" }
 //   ]
 // }
+```
+
+### create_draft
+
+Save an email as a draft in the account's Drafts folder. **Nothing is sent.** The draft stays in Drafts until you open it in Yahoo Mail, review it, add any attachments and send it yourself.
+
+**Parameters:**
+- `body` (required): Plain-text body of the email
+- `to` (optional when replying): Array of recipient addresses (`"name@example.com"` or `"Name <name@example.com>"`)
+- `cc`, `bcc` (optional): Arrays of addresses
+- `subject` (optional when replying): Subject line
+- `replyToUid` (optional): UID of an existing email to reply to. The recipient defaults to that email's Reply-To (or its sender), the subject defaults to `Re: <original subject>`, and `In-Reply-To`/`References` headers are set so the reply stays in the same conversation
+- `replyFolder` (optional): Folder containing the email being replied to (default: 'INBOX')
+- `includeOriginal` (optional): When replying, quote the original message below the body (default: true)
+
+**Response:** JSON with `status: "draft_saved"`, `sent: false`, the Drafts `folder`, the new draft's `uid` (when the server reports it), and the final `to`, `cc`, `bcc` and `subject`
+
+**Notes:**
+- The Drafts folder is found by its `\Drafts` special-use flag (Yahoo names it `Draft`)
+- Attachments are not supported by this tool; add them in Yahoo Mail before sending
+- The original email is opened read-only, so replying does not mark it as read
+
+**Examples:**
+```javascript
+// Draft a new email
+create_draft({
+  to: ["customer@example.com"],
+  subject: "Your vehicle is ready",
+  body: "Hi,\n\nYour vehicle is ready for pickup.\n\nThanks"
+})
+
+// Draft a reply to an existing email
+create_draft({
+  replyToUid: 510867,
+  body: "Hello,\n\nThe completed form is attached.\n\nThank you"
+})
 ```
 
 ### delete_emails
